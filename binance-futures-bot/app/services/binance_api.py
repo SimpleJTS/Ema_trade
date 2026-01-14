@@ -333,7 +333,10 @@ class BinanceAPI:
     
     async def place_stop_loss_order(self, symbol: str, side: str, quantity: float,
                                      stop_price: float, close_position: bool = False) -> dict:
-        """下止损单（使用python-binance库的futures_create_order）
+        """下止损单（使用新的 Algo Order API 端点）
+
+        注意：自2025年12月9日起，币安将条件单迁移到 Algo Service，
+        必须使用 /fapi/v1/algoOrder 端点和 triggerPrice 参数。
 
         Args:
             symbol: 交易对
@@ -344,40 +347,38 @@ class BinanceAPI:
         """
         side_desc = "买入止损" if side == "BUY" else "卖出止损"
 
-        # 使用python-binance库下单
-        client = self._get_binance_client()
+        # 获取精度信息并格式化
+        precision_info = await self.get_symbol_precision(symbol)
+        formatted_price = self.format_price(stop_price, precision_info)
+        formatted_qty = self.format_quantity(quantity, precision_info)
 
         try:
-            if close_position:
-                logger.info(f"[{symbol}] 提交止损单: {side_desc}, 止损价={round(stop_price, 6)}, 全仓平仓")
-                order = client.futures_create_order(
-                    symbol=symbol,
-                    side=side,
-                    type='STOP_MARKET',
-                    stopPrice=round(stop_price, 6),
-                    closePosition=True,
-                    timeInForce='GTC',
-                    newOrderRespType='RESULT'
-                )
-            else:
-                logger.info(f"[{symbol}] 提交止损单: {side_desc}, 减仓数量={round(quantity, 6)}, 止损价={round(stop_price, 6)}")
-                order = client.futures_create_order(
-                    symbol=symbol,
-                    side=side,
-                    type='STOP_MARKET',
-                    quantity=round(quantity, 6),
-                    stopPrice=round(stop_price, 6),
-                    timeInForce='GTC',
-                    reduceOnly=True,
-                    newOrderRespType='RESULT'
-                )
+            # 使用新的 Algo Order API 端点
+            params = {
+                "symbol": symbol,
+                "side": side,
+                "type": "STOP_MARKET",
+                "triggerPrice": formatted_price,  # 新API使用triggerPrice而非stopPrice
+            }
 
-            order_id = order.get('orderId')
-            logger.info(f"[{symbol}] 止损单挂单成功: {stop_price:.6f} (ID: {order_id})")
+            if close_position:
+                params["closePosition"] = "true"
+                logger.info(f"[{symbol}] 提交止损单(AlgoOrder): {side_desc}, 止损价={formatted_price}, 全仓平仓")
+            else:
+                params["quantity"] = formatted_qty
+                params["reduceOnly"] = "true"
+                logger.info(f"[{symbol}] 提交止损单(AlgoOrder): {side_desc}, 数量={formatted_qty}, 止损价={formatted_price}")
+
+            order = await self._request("POST", "/fapi/v1/algoOrder", params, signed=True)
+
+            # Algo订单返回algoId
+            order_id = order.get('algoId') or order.get('orderId')
+            logger.info(f"[{symbol}] 止损单挂单成功: {formatted_price} (algoId: {order_id})")
             return order
 
-        except BinanceAPIException as e:
-            logger.error(f"[{symbol}] 止损单挂单失败: {e}")
+        except httpx.HTTPStatusError as e:
+            error_msg = e.response.text if hasattr(e, 'response') else str(e)
+            logger.error(f"[{symbol}] 止损单挂单失败(HTTP): {error_msg}")
             raise
         except Exception as e:
             logger.error(f"[{symbol}] 止损单挂单失败: {e}")
